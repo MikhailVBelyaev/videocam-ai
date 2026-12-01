@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""ops/pulse — числа и проверки автоматических функций videocam-ai (камеры + YOLO, «кто появился»).
+
+Контракт: ~/Projects/ITCompanyPM1bot/docs/PULSE-CONTRACT.md. Только чтение: output/<cam>/<дата>/analytics.jsonl и events/*.json
+(считаются только строки и файлы, без кадров и координат), mtime кадра для веба, docker logs камер и tg_bot,
+mtime retention.log, размер output/. Ничего не шлёт. Описание метрик и порогов — README, раздел «Пульс (ops/pulse)».
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = Path(os.environ.get("VIDEOCAM_OUTPUT", ROOT / "output"))
+CAMERAS = [c for c in os.environ.get("VIDEOCAM_CAMERAS", "cam1,cam2").split(",") if c]
+CEILING_GB = float(os.environ.get("VIDEOCAM_CEILING_GB", "17"))   # потолок retention.py (README)
+MIN_FPS = float(os.environ.get("VIDEOCAM_MIN_FPS", "5"))          # норма 10 к/с (INFERENCE_FPS_MAX)
+UNSENT_GRACE_S = 600                                               # событие не ушло в Telegram за 10 мин — сбой
+
+now = time.time()
+metrics, checks = {}, []
+
+
+def check(name, status, detail):
+    checks.append({"name": name, "status": status, "detail": detail})
+
+
+def sh(cmd, timeout=30):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout + r.stderr
+    except Exception as e:  # noqa: BLE001
+        return 1, f"{type(e).__name__}: {e}"
+
+
+def utc_ts(s):
+    """Время в analytics/events — UTC без пояса (KB Projects/videocam-ai.md, «Грабли»)."""
+    return datetime.fromisoformat(s).replace(tzinfo=timezone.utc).timestamp()
+
+
+def day_dirs(cam, since):
+    d0 = datetime.fromtimestamp(since, timezone.utc).date()
+    d1 = datetime.fromtimestamp(now, timezone.utc).date()
+    while d0 <= d1:
+        yield OUT / cam / d0.isoformat()
+        d0 += timedelta(days=1)
+
+
+def ev_ts(name):
+    m = re.match(r"event_(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-(\d\d)_", name)
+    return utc_ts(f"{m[1]}T{m[2]}:{m[3]}:{m[4]}") if m else None
+
+
+def fps(container):
+    rc, out = sh(["docker", "logs", "--since", "5m", container], timeout=20)
+    pts = []
+    for m in re.finditer(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ \[INFO\] Diagnostic: frame (\d+)", out, re.M):
+        pts.append((datetime.fromisoformat(m[1]).timestamp(), int(m[2])))
+    if len(pts) < 2 or pts[-1][0] <= pts[0][0]:
+        return 0.0
+    return round((pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]), 1)
+
+
+def camera(cam, since):
+    det, tracks, persons, events, last_det = 0, set(), 0, [], None
+    for d in day_dirs(cam, since):
+        try:
+            with open(d / "analytics.jsonl", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                        t = utc_ts(r["timestamp"])
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if t >= since:
+                        det += 1
+                        tracks.add(r.get("tracking_id"))
+                        persons += r.get("class") == "person"
+                        last_det = t
+        except OSError:
+            pass
+        ed = d / "events"
+        if ed.is_dir():
+            for p in ed.glob("event_*.json"):
+                t = ev_ts(p.name)
+                if t and t >= since:
+                    events.append((p.name, t))
+    try:
+        frame_age = round((now - (OUT / cam / "frame_for_web.jpg").stat().st_mtime) / 60, 1)
+    except OSError:
+        frame_age = -1
+    f = fps(f"cams_grabber_{cam}")
+    try:
+        marker = (OUT / cam / ".last_sent_zone_event").read_text().strip()
+    except OSError:
+        marker = ""
+    unsent = sum(1 for n, t in events if n > marker and now - t > UNSENT_GRACE_S)
+    metrics.update({f"{cam}_detections": det, f"{cam}_objects": len(tracks), f"{cam}_person_detections": persons,
+                    f"{cam}_events": len(events), f"{cam}_fps": f, f"{cam}_frame_age_min": frame_age,
+                    f"{cam}_events_unsent": unsent,
+                    f"{cam}_last_detection_age_h": round((now - last_det) / 3600, 1) if last_det else -1})
+    if frame_age < 0 or frame_age > 5:
+        check(f"camera_{cam}", "fail", f"кадр не обновлялся {frame_age} мин — поток камеры стоит")
+    elif f < MIN_FPS:
+        check(f"camera_{cam}", "warn" if f > 0 else "fail", f"распознавание {f} к/с (норма 10)")
+    elif det == 0:
+        check(f"camera_{cam}", "warn", "поток идёт, но 0 детекций за окно — проверить зону/модель")
+    else:
+        check(f"camera_{cam}", "ok", f"{f} к/с, {len(tracks)} объектов, {len(events)} событий у дома за окно")
+    return len(events), unsent
+
+
+def telegram(since, events_total, unsent_total):
+    rc, out = sh(["docker", "logs", "--since", str(int(since)), "tg_bot"], timeout=40)
+    if rc != 0:
+        check("telegram_notify", "fail", f"журнал tg_bot не прочитан (rc={rc})")
+        return
+    sent = len(re.findall(r"\[INFO\] Sent output/", out))
+    errs = len(re.findall(r"\[ERROR\] Error sending", out))
+    clips = len(re.findall(r"clip sent", out))
+    metrics.update({"notify_sent": sent, "notify_errors": errs, "clips_sent": clips, "events_total": events_total,
+                    "events_unsent": unsent_total})
+    if unsent_total:
+        check("telegram_notify", "fail", f"{unsent_total} событий не ушли в Telegram дольше 10 мин (ошибок {errs})")
+    elif errs and not sent and events_total:
+        check("telegram_notify", "fail", f"0 отправок при {events_total} событиях, ошибок {errs}")
+    else:
+        # Ошибки при 0 неотправленных — бот повторял каждые 5 с во время обрыва связи и догнал: это не сбой бота.
+        tail = f", ошибок {errs} (догнал после обрыва связи)" if errs else ""
+        check("telegram_notify", "ok", f"отправлено {sent} уведомлений, роликов по кнопке {clips}{tail}")
+
+
+def retention():
+    try:
+        a = round((now - (ROOT / "retention.log").stat().st_mtime) / 3600, 1)
+    except OSError:
+        a = -1
+    rc, out = sh(["du", "-sk", str(OUT)], timeout=20)
+    gb = round(int(out.split()[0]) / 1048576, 1) if rc == 0 and out.split() and out.split()[0].isdigit() else -1
+    metrics.update({"retention_age_h": a, "output_gb": gb})
+    if a < 0 or a > 6:
+        check("retention", "fail", f"ретенция (cron :17) не отрабатывала {a} ч; output {gb} ГБ")
+    elif a > 2:
+        check("retention", "warn", f"ретенция {a} ч назад (ожидается раз в час); output {gb} ГБ")
+    elif gb > CEILING_GB * 1.2:
+        check("retention", "fail", f"output {gb} ГБ — выше потолка {CEILING_GB} ГБ, ретенция не справляется")
+    elif gb > CEILING_GB:
+        check("retention", "warn", f"output {gb} ГБ при потолке {CEILING_GB} ГБ")
+    else:
+        check("retention", "ok", f"ретенция {a} ч назад, output {gb} ГБ из {CEILING_GB}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--since", type=float, default=now - 86400)
+    a = ap.parse_args()
+    ev = un = 0
+    for cam in CAMERAS:
+        e, u = camera(cam, a.since)
+        ev, un = ev + e, un + u
+    telegram(a.since, ev, un)
+    retention()
+    print(json.dumps({
+        "project": "videocam-ai",
+        "window_h": round((now - a.since) / 3600, 1),
+        "metrics": metrics,
+        "headline": ["events_total", "notify_sent", "cam1_fps"],
+        "checks": checks,
+    }, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

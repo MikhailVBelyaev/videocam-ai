@@ -262,3 +262,28 @@ GPU0 55 °C, 24 %, 2.6 ГБ; ролик cam2 ±5 с из регистратор�
 3. **Распознавание 10 кадров/с вместо 15** (`INFERENCE_FPS_MAX`, по умолчанию `10`; pre-roll = 3 с × fps). Чтобы человек, проходящий через зону, накопил `MIN_PERSIST_FRAMES=4` кадров, 10 кадров/с хватает. Вернуть: `INFERENCE_FPS_MAX=15` в `environment`.
 
 **Как проверено.** В логе камеры при старте видна строка `Inference cap 10 fps, own event mp4 clips: off`. `qa_service` остановлен, новые `clip_*.mp4` после перезапуска не появляются. Цифры до и после — в коммите и в базе знаний.
+
+## Пульс (ops/pulse)
+
+**Зачем.** Поручение 01.12.2026: каждый проект сам считает работу автоматических функций, чтобы одним запросом понять
+«камеры в норме / нужен разбор». Раньше о вставшем потоке камеры или о недошедших уведомлениях узнавали по тишине в Telegram.
+Сборщик ПМ (`ITCompanyPM1bot/sys_scripts/pulse.py`) зовёт `ops/pulse --since <ts>` раз в час, числа — в `ITCompanyPM1bot/data/pulse.db`.
+Контракт — `ITCompanyPM1bot/docs/PULSE-CONTRACT.md`.
+
+**Как работает.** Python stdlib, только чтение: строки `output/<cam>/<дата>/analytics.jsonl` и файлы `events/*.json` за окно
+(время в них — UTC без пояса), mtime `frame_for_web.jpg`, строки `Diagnostic: frame N` в `docker logs cams_grabber_<cam>` за 5 мин
+(отсюда к/с), строки `Sent` / `Error sending` / `clip sent` в `docker logs tg_bot`, mtime `retention.log`, `du -sk output`.
+Кадры, координаты и классы по отдельности наружу не выдаются — только счётчики.
+
+| Проверка | Метрики | ok / warn / fail |
+|---|---|---|
+| `camera_<cam>` | `<cam>_detections`, `<cam>_objects` (разных треков), `<cam>_person_detections`, `<cam>_events` (подход к дому), `<cam>_fps`, `<cam>_frame_age_min` | кадр старше 5 мин = fail; к/с ниже 5 (норма 10) = warn, 0 = fail; 0 детекций при живом потоке = warn |
+| `telegram_notify` | `notify_sent`, `notify_errors`, `clips_sent`, `events_total`, `events_unsent` | событие новее отметки `.last_sent_zone_event` и старше 10 мин = fail; ошибки при 0 неотправленных = ok (повторы во время обрыва связи) |
+| `retention` | `retention_age_h`, `output_gb` | cron :17: >2 ч warn, >6 ч fail; output выше 17 ГБ warn, выше 20.4 ГБ fail |
+
+Камеры — `VIDEOCAM_CAMERAS` (по умолчанию `cam1,cam2`; cam3 не подключена). Headline: `events_total`, `notify_sent`, `cam1_fps`.
+
+**Как проверено (01.12.2026).** За 24 ч: cam1 9.4 к/с, 7 событий; cam2 8.9 к/с, 5 событий; событий 12 = отправлено 12 (`Sent` в журнале
+tg_bot), 1263 ошибки отправки — повторы во время утреннего обрыва интернета, всё догнано; output 13.1 ГБ. Время работы ~4 с.
+
+**Как выключить.** `chmod -x ops/pulse` (сборщик берёт только исполняемые) или удалить файл.
