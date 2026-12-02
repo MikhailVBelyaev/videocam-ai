@@ -103,8 +103,10 @@ def camera(cam, since):
                     f"{cam}_events": len(events), f"{cam}_fps": f, f"{cam}_frame_age_min": frame_age,
                     f"{cam}_events_unsent": unsent,
                     f"{cam}_last_detection_age_h": round((now - last_det) / 3600, 1) if last_det else -1})
-    if frame_age < 0 or frame_age > 5:
-        check(f"camera_{cam}", "fail", f"кадр не обновлялся {frame_age} мин — поток камеры стоит")
+    # frame_for_web.jpg пишется только при сохранении НОВОГО объекта (main_ssh.py), в тихое время он стареет при живом
+    # потоке — 02.12 18:05 ложная тревога по cam2. Поток стоит, только если и кадр старый, и распознавание 0 к/с.
+    if (frame_age < 0 or frame_age > 5) and f <= 0:
+        check(f"camera_{cam}", "fail", f"кадр не обновлялся {frame_age} мин и распознавание 0 к/с — поток камеры стоит")
     elif f < MIN_FPS:
         check(f"camera_{cam}", "warn" if f > 0 else "fail", f"распознавание {f} к/с (норма 10)")
     elif det == 0:
