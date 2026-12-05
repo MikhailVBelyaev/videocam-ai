@@ -279,7 +279,7 @@ GPU0 55 °C, 24 %, 2.6 ГБ; ролик cam2 ±5 с из регистратор�
 |---|---|---|
 | `camera_<cam>` | `<cam>_detections`, `<cam>_objects` (разных треков), `<cam>_person_detections`, `<cam>_events` (подход к дому), `<cam>_fps`, `<cam>_frame_age_min` | кадр старше 5 мин = fail; к/с ниже 5 (норма 10) = warn, 0 = fail; 0 детекций при живом потоке = warn |
 | `telegram_notify` | `notify_sent`, `notify_errors`, `clips_sent`, `events_total`, `events_unsent` | событие новее отметки `.last_sent_zone_event` и старше 10 мин = fail; ошибки при 0 неотправленных = ok (повторы во время обрыва связи) |
-| `retention` | `retention_age_h`, `output_gb` | cron :17: >2 ч warn, >6 ч fail; output выше 17 ГБ warn, выше 20.4 ГБ fail |
+| `retention` | `retention_age_h`, `output_gb` | cron :17: >2 ч warn, >6 ч fail; output выше 26 ГБ warn, выше 31.2 ГБ fail (05.12: было 17 при ~8 ГБ/сутки; сейчас cam1 ~10 + cam2 ~2 ГБ/сутки, хранение 2 дня = ~24 ГБ перед полуночью; диск x99 — 70 ГБ свободно) |
 
 Камеры — `VIDEOCAM_CAMERAS` (по умолчанию `cam1,cam2`; cam3 не подключена). Headline: `events_total`, `notify_sent`, `cam1_fps`.
 
