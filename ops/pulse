@@ -55,11 +55,28 @@ def ev_ts(name):
     return utc_ts(f"{m[1]}T{m[2]}:{m[3]}:{m[4]}") if m else None
 
 
+def recent_log(container, window_s=300):
+    """Строки журнала за последние window_s секунд. Не `--since`: после отключения света в файле журнала остаются нулевые
+    байты, `docker logs --since` обрывается на них и не доходит до свежих строк (17.12 — ложные 🔴 по живым камерам).
+    `--tail` читает с конца; если повреждение попало и в хвост, берём хвост короче."""
+    for tail in (4000, 1000, 200, 40):
+        _, out = sh(["docker", "logs", "--tail", str(tail), container], timeout=20)
+        lines = []
+        for line in out.splitlines():
+            m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ ", line)
+            if m and now - utc_ts(m[1]) <= window_s:
+                lines.append(line)
+        if lines:
+            return lines
+    return []
+
+
 def fps(container):
-    rc, out = sh(["docker", "logs", "--since", "5m", container], timeout=20)
     pts = []
-    for m in re.finditer(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ \[INFO\] Diagnostic: frame (\d+)", out, re.M):
-        pts.append((datetime.fromisoformat(m[1]).timestamp(), int(m[2])))
+    for line in recent_log(container):
+        m = re.match(r"(\S+ [\d:]+),\d+ \[INFO\] Diagnostic: frame (\d+)", line)
+        if m:
+            pts.append((utc_ts(m[1]), int(m[2])))
     if len(pts) < 2 or pts[-1][0] <= pts[0][0]:
         return 0.0
     return round((pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]), 1)

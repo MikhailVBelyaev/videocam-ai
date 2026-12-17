@@ -271,9 +271,14 @@ GPU0 55 °C, 24 %, 2.6 ГБ; ролик cam2 ±5 с из регистратор�
 Контракт — `ITCompanyPM1bot/docs/PULSE-CONTRACT.md`.
 
 **Как работает.** Python stdlib, только чтение: строки `output/<cam>/<дата>/analytics.jsonl` и файлы `events/*.json` за окно
-(время в них — UTC без пояса), mtime `frame_for_web.jpg`, строки `Diagnostic: frame N` в `docker logs cams_grabber_<cam>` за 5 мин
+(время в них — UTC без пояса), mtime `frame_for_web.jpg`, строки `Diagnostic: frame N` в `docker logs --tail` камеры за 5 мин
 (отсюда к/с), строки `Sent` / `Error sending` / `clip sent` в `docker logs tg_bot`, mtime `retention.log`, `du -sk output`.
 Кадры, координаты и классы по отдельности наружу не выдаются — только счётчики.
+
+**Почему `--tail`, а не `--since` (17.12.2026).** После отключения света в файле журнала Docker остаются нулевые байты;
+`docker logs --since` обрывается на них и свежих строк не отдаёт. Пульс видел 0 к/с и давал 🔴 по обеим живым камерам.
+Теперь `recent_log()` читает хвост (4000 → 1000 → 200 → 40 строк) и сам отбирает последние 5 минут по времени строки:
+вставший поток по-прежнему даёт 0 к/с. Проверено: `tests/test_pulse_fps.py` и живой запуск. Откат: `git revert` этого коммита.
 
 | Проверка | Метрики | ok / warn / fail |
 |---|---|---|
